@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SFL
 // @namespace    http://tampermonkey.net/
-// @version      2.6.4
+// @version      2.7.1
 // @description  SFL auto.
 // @author       You
 // @match        https://sunflower-land.com/play/*
@@ -98,13 +98,17 @@
   const FERTILIZED = [
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAANCAMAAACn6Q83AAAABGdBTUEAALGOfPtRkwAAACFQTFRFAAAAwMvcWmmIGBQl////JlxCY8dNJitEeMVop/+Ukv96pgoFnAAAAAt0Uk5TAP////////////99dn3VAAAAOElEQVQImVXMMQ4AMAgCQBck8f8PLqIdZLoEQoRCxoaZ/Koat8Yjm7URgQZwqFPXvGc9cX2ptZcPwv4Cs0IVRlAAAAAASUVORK5CYII=",
   ];
+  // Slot đầu hotbar đang chứa ảnh hạt (của bất kỳ cây nào); undefined nếu không có.
+  function findSeedSlot() {
+    return [...document.querySelectorAll(FIRST_HOTBAR_SLOT_SELECTOR)].find((slot) =>
+      [...slot.querySelectorAll("img")].some((el) => SEED_SLOT_SRCS.has(el.getAttribute("src")))
+    );
+  }
   // Điều kiện dừng của nhóm CROPS: ô đất trống (soil2.png) + slot hạt đầu hotbar còn hiển thị hạt
   // nhưng không còn badge số lượng (hết hạt). Slot đầu không chứa hạt -> không dừng.
   function isEmptySoilWithoutSeeds(img) {
     if (img.getAttribute("src") !== EMPTY_SOIL) return false;
-    const seedSlot = [...document.querySelectorAll(FIRST_HOTBAR_SLOT_SELECTOR)].find((slot) =>
-      [...slot.querySelectorAll("img")].some((el) => SEED_SLOT_SRCS.has(el.getAttribute("src")))
-    );
+    const seedSlot = findSeedSlot();
     if (!seedSlot) return false;
     return seedSlot.querySelector(SEED_COUNT_BADGE_SELECTOR) === null;
   }
@@ -348,7 +352,7 @@
         if (!el.isConnected) continue;
         // Kiểm tra tại thời điểm click vì hạt cạn dần trong lúc chạy.
         if (group.stopWhen?.(el)) {
-          console.log(`${group.key}: hết hạt, gặp ô đất trống, dừng.`);
+          console.log(`${group.key}: stopWhen thỏa, dừng.`);
           break;
         }
         const times = group.clicks ?? 1;
@@ -368,29 +372,54 @@
     }
   }
  
-  // ===== Panel chứa các nút thủ công, mặc định ẩn =====
-  // menuContainer: điểm neo duy nhất của nút Menu + panel; kéo container thì cả hai di chuyển theo.
-  const menuContainer = document.createElement("div");
-  Object.assign(menuContainer.style, {
-    position: "fixed",
-    zIndex: "2147483647",
-  });
-  document.body.appendChild(menuContainer);
+  // ===== Menu kéo thả (dùng chung cho Menu và Auto) =====
+  // Mỗi menu: container (fixed, neo left/bottom) chứa nút chính + panel (absolute, ẩn mặc định).
+  // Kéo nút chính để di chuyển, vị trí lưu localStorage theo positionKey.
+  // onTap(togglePanel): việc nút chính làm khi được bấm (không phải kéo).
+  const DRAG_THRESHOLD_PX = 5; // di chuyển dưới ngưỡng này vẫn tính là bấm
+  const PANEL_GAP_PX = 12;
 
-  const panel = document.createElement("div");
-  Object.assign(panel.style, {
-    position: "absolute",
-    left: "0px",
-    display: "none", // ẩn mặc định, nút tổng sẽ bật/tắt
-    flexDirection: "column",
-    gap: "8px",
-  });
-  menuContainer.appendChild(panel);
- 
-  function makeChildButton(label, color) {
-    const btn = document.createElement("button");
-    btn.textContent = label;
-    Object.assign(btn.style, {
+  function createDraggableMenu({ label, color, positionKey, defaultPosition, onTap }) {
+    // container: điểm neo duy nhất của nút chính + panel; kéo container thì cả hai di chuyển theo.
+    const container = document.createElement("div");
+    Object.assign(container.style, {
+      position: "fixed",
+      zIndex: "2147483647",
+    });
+    document.body.appendChild(container);
+
+    const panel = document.createElement("div");
+    Object.assign(panel.style, {
+      position: "absolute",
+      left: "0px",
+      display: "none", // ẩn mặc định, nút chính sẽ bật/tắt
+      flexDirection: "column",
+      gap: "8px",
+    });
+    container.appendChild(panel);
+
+    function makeChildButton(childLabel, childColor) {
+      const btn = document.createElement("button");
+      btn.textContent = childLabel;
+      Object.assign(btn.style, {
+        padding: "10px 16px",
+        background: childColor,
+        color: "#fff",
+        border: "none",
+        borderRadius: "8px",
+        fontSize: "14px",
+        fontFamily: "sans-serif",
+        cursor: "pointer",
+        boxShadow: "0 2px 8px rgba(0,0,0,0.3)",
+      });
+      panel.appendChild(btn);
+      return btn;
+    }
+
+    const masterButton = document.createElement("button");
+    masterButton.textContent = label;
+    Object.assign(masterButton.style, {
+      touchAction: "none", // để trình duyệt không cuộn trang khi đang kéo nút
       padding: "10px 16px",
       background: color,
       color: "#fff",
@@ -401,104 +430,205 @@
       cursor: "pointer",
       boxShadow: "0 2px 8px rgba(0,0,0,0.3)",
     });
-    panel.appendChild(btn);
-    return btn;
+    container.appendChild(masterButton);
+
+    let position;
+    let dragStart = null;
+    let dragged = false;
+
+    function clampPosition(pos) {
+      return {
+        left: Math.min(Math.max(pos.left, 0), window.innerWidth - masterButton.offsetWidth),
+        bottom: Math.min(Math.max(pos.bottom, 0), window.innerHeight - masterButton.offsetHeight),
+      };
+    }
+
+    function applyPosition(pos) {
+      position = clampPosition(pos);
+      container.style.left = `${position.left}px`;
+      container.style.bottom = `${position.bottom}px`;
+      // Nút ở nửa trên màn hình thì mở panel xuống dưới, ngược lại mở lên trên.
+      const opensDown = position.bottom + masterButton.offsetHeight / 2 > window.innerHeight / 2;
+      Object.assign(panel.style, opensDown
+        ? { top: "100%", bottom: "auto", marginTop: `${PANEL_GAP_PX}px`, marginBottom: "0px" }
+        : { top: "auto", bottom: "100%", marginTop: "0px", marginBottom: `${PANEL_GAP_PX}px` });
+    }
+
+    function endDrag() {
+      if (!dragStart) return;
+      dragStart = null;
+      if (dragged) localStorage.setItem(positionKey, JSON.stringify(position));
+    }
+
+    masterButton.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      dragged = false;
+      dragStart = { x: e.clientX, y: e.clientY, left: position.left, bottom: position.bottom };
+      masterButton.setPointerCapture(e.pointerId);
+    });
+    masterButton.addEventListener("pointermove", (e) => {
+      if (!dragStart) return;
+      const dx = e.clientX - dragStart.x;
+      const dy = e.clientY - dragStart.y;
+      if (!dragged && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+      dragged = true;
+      applyPosition({ left: dragStart.left + dx, bottom: dragStart.bottom - dy });
+    });
+    masterButton.addEventListener("pointerup", endDrag);
+    masterButton.addEventListener("pointercancel", endDrag);
+    window.addEventListener("resize", () => applyPosition(position));
+
+    function togglePanel() {
+      panel.style.display = panel.style.display === "none" ? "flex" : "none";
+    }
+
+    masterButton.addEventListener("click", () => {
+      if (dragged) { // click sinh ra sau khi nhả chuột lúc kéo: bỏ qua, không gọi onTap
+        dragged = false;
+        return;
+      }
+      onTap(togglePanel);
+    });
+
+    const savedPosition = localStorage.getItem(positionKey);
+    applyPosition(savedPosition === null ? defaultPosition : JSON.parse(savedPosition));
+
+    return { masterButton, panel, makeChildButton };
   }
- 
+
+  // ===== Menu: các nút click thủ công =====
+  const menu = createDraggableMenu({
+    label: "Menu",
+    color: "#111827",
+    positionKey: "sfl.menuPosition",
+    defaultPosition: { left: 20, bottom: 300 },
+    onTap: (togglePanel) => togglePanel(),
+  });
+
   // Tự tạo 1 nút cho mỗi nhóm trong MANUAL_GROUPS, gắn vào panel
   MANUAL_GROUPS.forEach((group) => {
-    group.button = makeChildButton(group.key, group.color);
+    group.button = menu.makeChildButton(group.key, group.color);
     group.button.addEventListener("click", () => runManualClick(group));
   });
- 
-  // ===== Nút tổng: chỉ bật/tắt panel =====
-  const masterButton = document.createElement("button");
-  masterButton.textContent = "Menu";
-  Object.assign(masterButton.style, {
-    touchAction: "none", // để trình duyệt không cuộn trang khi đang kéo nút
-    padding: "10px 16px",
-    background: "#111827",
-    color: "#fff",
-    border: "none",
-    borderRadius: "8px",
-    fontSize: "14px",
-    fontFamily: "sans-serif",
-    cursor: "pointer",
-    boxShadow: "0 2px 8px rgba(0,0,0,0.3)",
-  });
-  menuContainer.appendChild(masterButton);
 
-  // ===== Kéo nút Menu: vị trí tính theo left/bottom, lưu vào localStorage =====
-  const MENU_POSITION_KEY = "sfl.menuPosition";
-  const DEFAULT_MENU_POSITION = { left: 20, bottom: 300 };
-  const DRAG_THRESHOLD_PX = 5; // di chuyển dưới ngưỡng này vẫn tính là bấm
-  const PANEL_GAP_PX = 12;
+  // ===== Auto trồng và thu hoạch =====
+  // Thêm cây mới: thêm 1 object vào AUTO_CROPS (crop = tên thư mục ảnh hạt của cây trong game-assets/crops).
+  // Điều kiện chạy: slot đầu hotbar là seed.png của đúng cây và còn hạt (assertAutoReady, không thỏa thì throw).
+  // Mỗi lượt = 1 lần runManualClick (srcs = SEEDS như nhóm CROPS): thu hoạch MỌI cây đã chín (kể cả cây khác cây đã chọn),
+  // trồng lại cây đã chọn ở click 2, và trồng cả ô đất trống. Cây đang mọc không bị đụng tới.
+  // Lượt kế tiếp do polling DOM, không phụ thuộc thời gian chờ của cây.
+  const AUTO_CROPS = [
+    { key: "SUNFLOWER", color: "#eab308", crop: "sunflower" },
+    { key: "POTATO", color: "#a16207", crop: "potato" },
+    { key: "RHUBARB", color: "#be123c", crop: "rhubarb" },
+    { key: "ZUCCHINI", color: "#15803d", crop: "zucchini" },
+    { key: "PUMPKIN", color: "#c2410c", crop: "pumpkin" },
+    { key: "CARROT", color: "#f97316", crop: "carrot" },
+    { key: "YAM", color: "#7c3aed", crop: "yam" },
+  ];
+  const CROPS_BASE_URL = "https://sunflower-land.com/game-assets/crops";
+  const AUTO_POLL_MS = 5000; // chu kỳ quét ô chín / ô trống
+  const AUTO_MASTER_COLOR = "#0f766e";
+  const AUTO_STOP_COLOR = "#dc2626";
 
-  let menuPosition;
-  let dragStart = null;
-  let dragged = false;
+  // Cây đang auto, null = không chạy. Stop = đặt về null; lượt đang chạy tự dừng ở lần kiểm tra kế tiếp (stopWhen).
+  let runningAuto = null;
+  let autoTimer = null;
 
-  function clampMenuPosition(pos) {
-    return {
-      left: Math.min(Math.max(pos.left, 0), window.innerWidth - masterButton.offsetWidth),
-      bottom: Math.min(Math.max(pos.bottom, 0), window.innerHeight - masterButton.offsetHeight),
-    };
+  // Throw nếu không đủ điều kiện: đúng trang, slot đầu hotbar là hạt của cây này và còn hạt.
+  function assertAutoReady(auto) {
+    if (!isAllowedPage()) throw new Error(`AUTO ${auto.key}: sai trang.`);
+    const seedSlot = findSeedSlot();
+    if (!seedSlot) throw new Error(`AUTO ${auto.key}: slot đầu hotbar không có hạt.`);
+    const isThisSeed = [...seedSlot.querySelectorAll("img")].some((el) => el.getAttribute("src") === auto.seedSrc);
+    if (!isThisSeed) throw new Error(`AUTO ${auto.key}: slot đầu hotbar không phải hạt ${auto.key}.`);
+    if (seedSlot.querySelector(SEED_COUNT_BADGE_SELECTOR) === null) throw new Error(`AUTO ${auto.key}: hết hạt.`);
   }
 
-  function applyMenuPosition(pos) {
-    menuPosition = clampMenuPosition(pos);
-    menuContainer.style.left = `${menuPosition.left}px`;
-    menuContainer.style.bottom = `${menuPosition.bottom}px`;
-    // Nút ở nửa trên màn hình thì mở panel xuống dưới, ngược lại mở lên trên.
-    const opensDown = menuPosition.bottom + masterButton.offsetHeight / 2 > window.innerHeight / 2;
-    Object.assign(panel.style, opensDown
-      ? { top: "100%", bottom: "auto", marginTop: `${PANEL_GAP_PX}px`, marginBottom: "0px" }
-      : { top: "auto", bottom: "100%", marginTop: "0px", marginBottom: `${PANEL_GAP_PX}px` });
+  // Còn ô đã chín (cây bất kỳ) hoặc ô đất trống để xử lý không.
+  function hasAutoTargets(auto) {
+    return [...getContainer().querySelectorAll("img")].some((el) => auto.group.targetSet.has(el.getAttribute("src")));
   }
 
-  function endDrag() {
-    if (!dragStart) return;
-    dragStart = null;
-    if (dragged) localStorage.setItem(MENU_POSITION_KEY, JSON.stringify(menuPosition));
+  function setAutoMasterRunning(running) {
+    autoMenu.masterButton.textContent = running ? "Stop" : "Auto";
+    autoMenu.masterButton.style.background = running ? AUTO_STOP_COLOR : AUTO_MASTER_COLOR;
   }
 
-  masterButton.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
-    dragged = false;
-    dragStart = { x: e.clientX, y: e.clientY, left: menuPosition.left, bottom: menuPosition.bottom };
-    masterButton.setPointerCapture(e.pointerId);
-  });
-  masterButton.addEventListener("pointermove", (e) => {
-    if (!dragStart) return;
-    const dx = e.clientX - dragStart.x;
-    const dy = e.clientY - dragStart.y;
-    if (!dragged && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
-    dragged = true;
-    applyMenuPosition({ left: dragStart.left + dx, bottom: dragStart.bottom - dy });
-  });
-  masterButton.addEventListener("pointerup", endDrag);
-  masterButton.addEventListener("pointercancel", endDrag);
-  window.addEventListener("resize", () => applyMenuPosition(menuPosition));
+  function stopAuto() {
+    clearTimeout(autoTimer);
+    runningAuto = null;
+    setAutoMasterRunning(false);
+  }
 
-  masterButton.addEventListener("click", () => {
-    if (dragged) { // click sinh ra sau khi nhả chuột lúc kéo: bỏ qua, không toggle
-      dragged = false;
+  // Mỗi tick: kiểm tra điều kiện, chạy 1 lượt nếu có việc, rồi mới hẹn tick kế tiếp
+  // (setTimeout nối tiếp nên các lượt không bao giờ chồng nhau). Lỗi: dừng auto rồi throw tiếp.
+  async function autoTick(auto) {
+    try {
+      assertAutoReady(auto);
+      // Đang chạy nhóm khác (thủ công) thì bỏ qua tick này, tick sau thử lại.
+      if (!runningGroup && hasAutoTargets(auto)) await runManualClick(auto.group);
+    } catch (error) {
+      stopAuto();
+      throw error;
+    }
+    if (runningAuto !== auto) return; // người dùng bấm Stop giữa lượt
+    autoTimer = setTimeout(() => autoTick(auto), AUTO_POLL_MS);
+  }
+
+  async function startAuto(auto) {
+    if (runningGroup) {
+      console.log(`AUTO ${auto.key}: đang chạy ${runningGroup.key}, bỏ qua lần bấm này.`);
       return;
     }
-    const isHidden = panel.style.display === "none";
-    panel.style.display = isHidden ? "flex" : "none";
+    runningAuto = auto;
+    autoMenu.panel.style.display = "none"; // đóng panel: chỉ còn nút Stop, nên các nút cây không bấm được khi đang chạy
+    setAutoMasterRunning(true);
+    await autoTick(auto);
+  }
+
+  const autoMenu = createDraggableMenu({
+    label: "Auto",
+    color: AUTO_MASTER_COLOR,
+    positionKey: "sfl.autoPosition",
+    defaultPosition: { left: 120, bottom: 300 },
+    onTap: (togglePanel) => {
+      if (runningAuto) {
+        console.log(`AUTO ${runningAuto.key}: người dùng bấm Stop.`);
+        stopAuto();
+      } else {
+        togglePanel();
+      }
+    },
   });
 
-  const savedMenuPosition = localStorage.getItem(MENU_POSITION_KEY);
-  applyMenuPosition(savedMenuPosition === null ? DEFAULT_MENU_POSITION : JSON.parse(savedMenuPosition));
- 
+  AUTO_CROPS.forEach((auto) => {
+    auto.seedSrc = `${CROPS_BASE_URL}/${auto.crop}/seed.png`;
+    // Nhóm cho runManualClick, cùng đối tượng click với nhóm CROPS (không có button: nút cây do Auto quản lý).
+    auto.group = {
+      key: `AUTO_${auto.key}`,
+      srcs: SEEDS,
+      targetSet: new Set(SEEDS),
+      clicks: 2, // click 1 thu hoạch, click 2 trồng lại (giống nhóm CROPS)
+      stopWhen: () => {
+        if (runningAuto !== auto) return true; // đã bấm Stop
+        assertAutoReady(auto); // hết hạt / đổi slot / sai trang -> throw
+        return false;
+      },
+    };
+    auto.button = autoMenu.makeChildButton(auto.key, auto.color);
+    auto.button.addEventListener("click", () => startAuto(auto));
+  });
+
   // ===== Ẩn toàn bộ nút khi không đúng ALLOWED_HOST / ALLOWED_PATH =====
   function syncButtonsVisibility() {
     const allowed = isAllowedPage();
-    masterButton.style.display = allowed ? "" : "none";
-    if (!allowed) panel.style.display = "none";
+    [menu, autoMenu].forEach(({ masterButton, panel }) => {
+      masterButton.style.display = allowed ? "" : "none";
+      if (!allowed) panel.style.display = "none";
+    });
   }
- 
+
   syncButtonsVisibility();
   setInterval(syncButtonsVisibility, PAGE_CHECK_INTERVAL_MS);
 })();
