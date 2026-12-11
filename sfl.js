@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SFL
 // @namespace    http://tampermonkey.net/
-// @version      2.7.1
+// @version      3.0.0
 // @description  SFL auto.
 // @author       You
 // @match        https://sunflower-land.com/play/*
@@ -55,7 +55,6 @@
     "https://sunflower-land.com/game-assets/crops/kale/plant.png",
     "https://sunflower-land.com/game-assets/crops/artichoke/plant.png",
     "https://sunflower-land.com/game-assets/crops/barley/plant.png",
-    "https://sunflower-land.com/game-assets/crops/soil2.png",
     "https://sunflower-land.com/game-assets/crops/crystal_leaf/plant.png",
   ];
     const FERTILIZE = [
@@ -87,122 +86,130 @@
   // Cây ở giai đoạn "almost" cũng cần bón phân: suy ra từ danh sách seedling (cùng tên cây).
   const FERTILIZE_ALMOST = FERTILIZE.map((url) => url.replace("/seedling.png", "/almost.png"));
   const FERTILIZE_HALFWAY = FERTILIZE.map((url) => url.replace("/seedling.png", "/halfway.png"));
-  // Ô đất trống và ảnh hạt trong hotbar (seed.png suy ra từ plant.png của SEEDS, bỏ soil2.png).
-  const EMPTY_SOIL = "https://sunflower-land.com/game-assets/crops/soil2.png";
-  const SEED_SLOT_SRCS = new Set(
-    SEEDS.filter((url) => url !== EMPTY_SOIL).map((url) => url.replace("/plant.png", "/seed.png"))
-  );
-  // Slot đầu của hotbar; badge số lượng hạt nằm trong div.absolute.z-10 của slot.
-  const FIRST_HOTBAR_SLOT_SELECTOR = "div.flex.flex-col.items-center > div.relative:first-child";
-  const SEED_COUNT_BADGE_SELECTOR = "div.absolute.z-10";
-  const FERTILIZED = [
-    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAANCAMAAACn6Q83AAAABGdBTUEAALGOfPtRkwAAACFQTFRFAAAAwMvcWmmIGBQl////JlxCY8dNJitEeMVop/+Ukv96pgoFnAAAAAt0Uk5TAP////////////99dn3VAAAAOElEQVQImVXMMQ4AMAgCQBck8f8PLqIdZLoEQoRCxoaZ/Koat8Yjm7URgQZwqFPXvGc9cX2ptZcPwv4Cs0IVRlAAAAAASUVORK5CYII=",
-  ];
-  // Slot đầu hotbar đang chứa ảnh hạt (của bất kỳ cây nào); undefined nếu không có.
-  function findSeedSlot() {
-    return [...document.querySelectorAll(FIRST_HOTBAR_SLOT_SELECTOR)].find((slot) =>
-      [...slot.querySelectorAll("img")].some((el) => SEED_SLOT_SRCS.has(el.getAttribute("src")))
+  // ===== Truy cập engine game (Phaser) =====
+  // Game không lộ global: hook 1 lần SceneManager.prototype.update để lấy this.game, rồi trả lại hàm gốc.
+  // Tên class bị minify và đổi mỗi bản build; chỉ dựa vào tên property (renderers, plots, nodes, rendererKey, affordance, plotAffordance).
+  // Key scene do nextSceneKey("farm") sinh, số đếm tăng mỗi lần mount (farm#1, farm#2...), nên không so key cứng.
+  const FARM_SCENE_KEY_PATTERN = /^farm#\d+$/;
+  const GAME_CAPTURE_TIMEOUT_MS = 2000;
+
+  function captureGame() {
+    return new Promise((resolve, reject) => {
+      if (!window.Phaser) throw new Error("window.Phaser không tồn tại.");
+      const proto = window.Phaser.Scenes.SceneManager.prototype;
+      const original = proto.update;
+      const timer = setTimeout(() => {
+        proto.update = original;
+        reject(new Error("Không bắt được game: SceneManager.update không chạy (tab bị ẩn?)."));
+      }, GAME_CAPTURE_TIMEOUT_MS);
+      proto.update = function (...args) {
+        proto.update = original;
+        clearTimeout(timer);
+        resolve(this.game);
+        return original.apply(this, args);
+      };
+    });
+  }
+
+  async function getFarmScene() {
+    const game = await captureGame();
+    const activeScenes = game.scene.getScenes(true);
+    const farmScenes = activeScenes.filter((scene) => FARM_SCENE_KEY_PATTERN.test(scene.sys.settings.key));
+    if (farmScenes.length !== 1) {
+      const keys = activeScenes.map((scene) => scene.sys.settings.key);
+      throw new Error(`Cần đúng 1 scene farm#N đang active, thấy ${farmScenes.length} (scene active: ${JSON.stringify(keys)}).`);
+    }
+    const [scene] = farmScenes;
+    if (!Array.isArray(scene.renderers)) throw new Error("scene.renderers không phải mảng.");
+    return scene;
+  }
+
+  function findRenderers(scene, predicate, description) {
+    const found = scene.renderers.filter(predicate);
+    if (found.length === 0) throw new Error(`Không tìm thấy renderer: ${description}.`);
+    return found;
+  }
+
+  // Tài nguyên (tree, stone, iron, gold, fruitPatch...): chỉ lấy node sẵn sàng bấm (affordance "pointer").
+  // "default" = đang hồi, "not-allowed" = thiếu tool.
+  function collectNodes(scene, rendererKey) {
+    return findRenderers(scene, (r) => r.rendererKey === rendererKey, `rendererKey ${rendererKey}`).flatMap((r) =>
+      [...r.nodes]
+        .filter(([id]) => r.affordance(id) === "pointer")
+        .map(([id, node]) => ({ id, zone: node.zone }))
     );
   }
-  // Điều kiện dừng của nhóm CROPS: ô đất trống (soil2.png) + slot hạt đầu hotbar còn hiển thị hạt
-  // nhưng không còn badge số lượng (hết hạt). Slot đầu không chứa hạt -> không dừng.
-  function isEmptySoilWithoutSeeds(img) {
-    if (img.getAttribute("src") !== EMPTY_SOIL) return false;
-    const seedSlot = findSeedSlot();
-    if (!seedSlot) return false;
-    return seedSlot.querySelector(SEED_COUNT_BADGE_SELECTOR) === null;
+
+  function findCropRenderer(scene) {
+    return findRenderers(scene, (r) => r.plots instanceof Map && typeof r.plotAffordance === "function", "plots")[0];
+  }
+
+  // Phần đường dẫn sau "/crops/" của texture key (vd "potato/plant.png"), cùng dạng với cropPath(url) của dữ liệu ảnh.
+  const cropPath = (url) => url.split("/crops/")[1];
+  const RIPE_TEXTURES = new Set(SEEDS.map(cropPath));
+  const FERTILIZE_TEXTURES = new Set([...FERTILIZE, ...FERTILIZE_ALMOST, ...FERTILIZE_HALFWAY].map(cropPath));
+  const plotTexture = (plot) => cropPath(plot.art.texture.key);
+
+  // Ô đất: chỉ lấy ô đã mở khóa (drawnFrom.fertile) và sẵn sàng bấm (plotAffordance "pointer"), rồi lọc thêm theo isWanted.
+  // plotAffordance "pointer" cho cả đất trống và cây chín (mọi item chọn), và cho cây đang mọc khi item chọn là compost chưa bón.
+  function collectPlots(scene, isWanted) {
+    const renderer = findCropRenderer(scene);
+    return [...renderer.plots]
+      .filter(([id, plot]) => plot.drawnFrom.fertile && renderer.plotAffordance(id) === "pointer" && isWanted(plot))
+      .map(([id, plot]) => ({ id, zone: plot.zone, empty: !plot.growing }));
+  }
+
+  // Đất trống hoặc cây đã chín (không gồm cây đang mọc, kể cả khi đang chọn compost).
+  function collectCrops(scene) {
+    return collectPlots(scene, (plot) => !plot.growing || RIPE_TEXTURES.has(plotTexture(plot)));
+  }
+
+  // Item đang chọn ở hotbar (tên item, vd "Pickaxe") và còn trong inventory không.
+  function selectedItem(scene) {
+    return findCropRenderer(scene).bridge.ui.get().selectedItem;
+  }
+  function hasStock(scene, item) {
+    const inventory = findCropRenderer(scene).bridge.select((state) => state.context.state.inventory);
+    return inventory[item]?.gt(0) ?? false;
   }
 
   // ===== Danh sách chỉ click khi bấm nút thủ công =====
-  // Thêm nhóm mới: thêm 1 dòng vào mảng này, mọi logic/nút bên dưới tự chạy theo.
+  // Thêm nhóm mới: thêm 1 object vào mảng này, mọi logic/nút bên dưới tự chạy theo.
+  // { key, color, collect(scene) -> [{ id, zone, empty? }], clicks?, stopWhen?(scene, target) }
+  // clicks = số lần click liên tiếp trên mỗi mục tiêu (mặc định 1, cách nhau 10-20ms).
+  // stopWhen đúng -> break cả nhóm, kiểm tra ngay trước mỗi mục tiêu.
   const MANUAL_GROUPS = [
-    {
-      key: "ROCK",
-      color: "#313131",
-      srcs: ["https://sunflower-land.com/game-assets/resources/stone_small.png"],
-      filter: (img) => isResourceClickable(img, 1),
-    },
-    {
-      key: "GOLD",
-      color: "#ffbf00",
-      srcs: ["https://sunflower-land.com/game-assets/resources/gold_small.png"],
-      filter: (img) => isResourceClickable(img, 2), // GOLD: ảnh nằm trong div.relative, div này nằm trong div.cursor-pointer
-    },
-    {
-      key: "IRON",
-      color: "#a9a9a9",
-      srcs: ["https://sunflower-land.com/game-assets/resources/iron_small.png"],
-      filter: (img) => isResourceClickable(img, 1), // IRON: ảnh nằm trực tiếp trong div.cursor-pointer
-    },
-    {
-      key: "FRUIT",
-      color: "#ee4b2b",
-      srcs: ["https://sunflower-land.com/game-assets/fruit/bush_shrub.png",
-            "https://sunflower-land.com/game-assets/fruit/dead_tree.webp",
-            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB8AAAAjCAYAAABsFtHvAAAAAXNSR0IArs4c6QAAA2dJREFUWIWtlkFLG1EQx/8r0aWQQlpIFSFqpHoytPWSFpoUhFbxVHr20K/QS3vxC1gPXj1LPoM0HgImhSQ9BMJ6CElxg7mkXVpDFUpUmh7WeTv79u1uog4Esu/tzO8/82ZeosHHsltrA/5c/PRF83v3phbxgy5kxwEAaSzbG1sYBImQxZIFiXZtZLfWBgTtmedifTWZBQBUUUOreOkJuLixMkitDxBLRoXYKmoAgFbx0leEJgewOjriiT5iySgAO/O8WcRqMou8WQQAWB1dBFvcWBlMpSaEDxcNQKxxHxfcD8yNApB1jQsAwFRqAgAQT/RhdXQsZMdd2ZMf7XMBY6Tc2NcQT/Q9JVc9cygZAQhKVYslo2I9nui7eiPCg1kdiJdkoCpruQJWR4fVsc+4hSrz1kVcbqLsQVmRo9XRBeysfSX27s9FXH4EkY9PblblGNBRbGTTYi1vFgWcg7kAajwCU/X8pmVMBU6tD8Sc582iAMuZqp75e7Fk1DUlVBU6d995VammNWPfWzCetd+4ymPnmXNypszJmQug8nMgz5aPFz/3VvHSJdBzvZJTz3QcedaA3eG2UAfMIfZ3uhccv3jCPZIRytruVHcWqnHjYyZDe+a5c0zJGhNAcCd+17hwNxy/aGQogevTbdSn2+LcSWAay57mIogsngR5up1A/ENBGtuz0J8/BAA03v1xCaiihipqiCWjgQK4ueDy5dI1LsSnsT0LlA30K7+hf3gFAMoKUAL8uZkraPwm7BoXaOYK2pi8yaHNXEFr5gpafboNAA6YRFxXgarTM8+VvwOcQXEBdrc3cwUN19csbbqsbHgjvkihXjnEE2MOgO7pF1uUk5Qc1zVqSiiAe5+Ptb8fMVBl7YXRGeuefdk8DTeK9XcOsVmZxOnBSUbVVLzEKhvqT2H80eOXAHDy/l+Jr/96+hYAsLNbxl7Dyjx4M1Oipg0DA4o/kCoo2WZlEq+fTToL1WPX+6cHJxlgpnTV6+Ps249MSE7+cBk8rNkCnBjWz+9f/d5VnnkQeCk9P5KYoFiezMMyPqoeewQspeeB3XJpr2GFljoQPowdSWcdZn7lv9Wo3dZGggeVddSSA4o5v2mXh5mq7MpL4K4F+I2b7w10VwKC5jzw+rutgCBwKPymIsKgI8GHFTEslOw/cNcyyfgTT8gAAAAASUVORK5CYII=",
-            "data:image/webp;base64,UklGRi4BAABXRUJQVlA4TCIBAAAvEUAHEF9gJAASXkAk2bzgawe4gEneMBTZxv+4uhoFtBVAFsJRG0lqgy+CIaVBuiY1ikWQbVOx0R/sAYD/f0ZW5rOLTjOlNCP63IZc2y6Ao+1/2ub3+ME1W8p+/uVOeACD5MJEkuID2LpAmcl2aMuoW5TpeHXvENH/CQDAbDSGRfqP1HZoI2QQve08hdCsbA2VjbBQ7G3IbaCnNBdvQ9y3hkIV6tlvPw9Lobn0v3477UhybZ+fdSaecyHT+7P691eUGYeoPq/4UXczVOy8K/SVn3NdZrw49cNcsXJbciDn9cQDs4EwryaeMxtAyD6vtgFg1Zx38XfPDPyGUJoVC0BATM6TBRAZJogQEBmzS2QFRCOz0kQjIrJAzUDQYAEIiMgCAA==",
-            "data:image/webp;base64,UklGRi4BAABXRUJQVlA4TCIBAAAvEUAHEF9gJJKUV5/g5zUKh0NTi86UoIaaSLaan9pExgAVHtBKhSIEKW0kBTpehcOhUfRfFiWcEAgkgW2/WADAbUuZQ13NNCtsvNv0l/Ra/8JzAMfZ/vTNZwXH/y9JO/Nu6efAWMn+FVbDRYJlhgMwTOgrRL2fDxHRfwFBEWsAcA1FOvUBQLOOrqYZNrFbDIPUbJTJ55EYaBZ+PDA1rC04GTt5wOH/0EqUk/bh+x7bZFx7bSGToTOpdulleRSs6x++u9cjezPaPHznwwczfti8XLhba9NRG0E2g8RZWycTxnvOAJZlebRdA3Qwr0c1ANCbhw8AgLV83y7s5NwsaJdXFYCK2K2SAogy94hQEeXcJVIV0VdeLdEXESlQGVAVFMoVAA==",
-            "https://sunflower-land.com/game-assets/fruit/orange/orange_tree.png",
-            "https://sunflower-land.com/game-assets/fruit/apple/apple_tree.png",
-            "https://sunflower-land.com/game-assets/fruit/blueberry/blueberry_bush.png",]
-    },
-    {
-      key: "TREES",
-      color: "#a52a2a",
-      srcs: ["https://sunflower-land.com/game-assets/resources/tree/Desert/summer_desert_tree.webp",
-            "https://sunflower-land.com/game-assets/resources/tree/Desert/autumn_desert_tree.webp",
-            "https://sunflower-land.com/game-assets/resources/tree/Desert/winter_desert_tree.webp",
-            "https://sunflower-land.com/game-assets/resources/tree/Desert/spring_desert_tree.webp",],
-      clicks: 3, // mỗi ảnh được click 3 lần liên tiếp
-      targetSelector: "div.cursor-pointer", // sau click đầu game thay img bằng spritesheet, nên click div bao quanh (không bị thay)
-    },
+    { key: "ROCK", color: "#313131", collect: (scene) => collectNodes(scene, "stone") },
+    { key: "GOLD", color: "#ffbf00", collect: (scene) => collectNodes(scene, "gold") },
+    { key: "IRON", color: "#a9a9a9", collect: (scene) => collectNodes(scene, "iron") },
+    { key: "FRUIT", color: "#ee4b2b", collect: (scene) => collectNodes(scene, "fruitPatch") },
+    { key: "TREES", color: "#a52a2a", clicks: 3, collect: (scene) => collectNodes(scene, "tree") }, // mỗi cây 3 click
     {
       key: "FERTILIZE",
       color: "#FFBF00",
-      srcs: [...FERTILIZE, ...FERTILIZE_ALMOST, ...FERTILIZE_HALFWAY],
-      filter: (img) => isFertilizeEligible(img),
+      // Cây đang mọc (seedling/halfway/almost); plotAffordance "pointer" chỉ khi item chọn là compost và ô chưa bón.
+      collect: (scene) => collectPlots(scene, (plot) => FERTILIZE_TEXTURES.has(plotTexture(plot))),
     },
     {
       key: "CROPS",
       color: "#16a34a",
-      srcs: SEEDS,
-      clicks: 2, // mỗi ảnh được click 2 lần liên tiếp
-      stopWhen: (img) => isEmptySoilWithoutSeeds(img), // dừng cả nhóm khi gặp ô đất trống mà hotbar hết hạt
+      clicks: 2, // click 1 thu hoạch, click 2 trồng lại
+      collect: collectCrops,
+      // Dừng cả nhóm khi gặp ô đất trống mà item đang chọn đã hết trong inventory.
+      stopWhen: (scene, target) => target.empty && !hasStock(scene, selectedItem(scene)),
     },
 
-    // Thêm nhóm mới tại đây, ví dụ:
-    // {
-    //   key: "FRUIT",
-    //   color: "#db2777",
-    //   srcs: ["https://sunflower-land.com/game-assets/..."],
-    // },
+    // Thêm nhóm mới tại đây.
   ];
 
 
   const CLOSE_DIV_CLASS = "mb-1 w-full flex justify-center";
   const CLOSE_DIV_TEXT = "Close";
   const CONTAINER_SELECTOR = "div.w-full.h-full.relative";
-  // Mỗi ô đất (plot) được bọc trong 1 div cùng class với CONTAINER_SELECTOR
-  // (dùng chung vì trùng class thật trên trang), bên trong có thể chứa 1 div
-  // chỉ báo trạng thái (ví dụ: đã bón phân) theo FERTILIZE_INDICATOR_SELECTOR.
-  const FERTILIZE_INDICATOR_SELECTOR = "div.absolute.z-20.pointer-events-none.flex";
-  // Div bọc ảnh cây (có class cursor-pointer) nằm NGANG HÀNG với các div chỉ báo,
-  // nên phải lấy parent của nó mới là "ô đất" chứa cả ảnh cây lẫn div chỉ báo.
-  const PLOT_CLICKABLE_SELECTOR = "div.cursor-pointer";
-  // Tài nguyên (IRON, GOLD) chỉ click được khi div cursor-pointer là tổ tiên cách ảnh đúng
-  // `levels` cấp (IRON: 1, GOLD: 2). Trạng thái chưa sẵn sàng: ảnh nằm trong div.opacity-50
-  // bên trong div.pointer-events-none, không có div cursor-pointer ở cấp đó.
-  const RESOURCE_CLICKABLE_SELECTOR = "div.cursor-pointer";
-  const TARGET_FERTILIZED = new Set(FERTILIZED);
  
   // Khoảng delay giữa mỗi click.
   const CLICK_DELAY_MIN_MS = 10;
   const CLICK_DELAY_MAX_MS = 20;
- 
-  MANUAL_GROUPS.forEach((g) => {
-    g.targetSet = new Set(g.srcs);
-    console.log(`${g.key}: ${g.srcs.length} -> unique ${g.targetSet.size}`);
-  });
  
   function isMatchCloseDiv(el) {
     return (
@@ -214,33 +221,6 @@
  
   function isMatch(el) {
     return isMatchCloseDiv(el);
-  }
- 
-  function isResourceClickable(img, levels) {
-    let node = img;
-    for (let i = 0; i < levels; i++) node = node?.parentElement;
-    return node?.matches(RESOURCE_CLICKABLE_SELECTOR) ?? false;
-  }
- 
-  // Điều kiện riêng cho nhóm FERTILIZE: chỉ click ô đất (seedling) khi ô đó CHƯA bón phân.
-  // Ô đất có thể chứa NHIỀU div chỉ báo (FERTILIZE_INDICATOR_SELECTOR), mỗi div chứa img khác nhau.
-  //   - Đã bón phân: có ÍT NHẤT 1 div chỉ báo chứa <img> có src thuộc FERTILIZED -> bỏ qua
-  //   - Chưa bón phân: không div chỉ báo nào chứa img thuộc FERTILIZED
-  //     (kể cả không có div chỉ báo, hoặc có div chỉ báo nhưng chỉ chứa img khác) -> được click
-  function isFertilizeEligible(img) {
-    // closest(CONTAINER_SELECTOR) một mình sẽ trả về chính div cursor-pointer (cũng có class
-    // "w-full h-full relative"), div này KHÔNG chứa div chỉ báo -> không bao giờ phát hiện được.
-    const clickable = img.closest(PLOT_CLICKABLE_SELECTOR);
-    const plot = clickable ? clickable.parentElement : img.closest(CONTAINER_SELECTOR);
-    if (!plot) return true; // không xác định được plot -> không chặn, vẫn cho click
- 
-    const alreadyFertilized = [...plot.querySelectorAll(FERTILIZE_INDICATOR_SELECTOR)].some(
-      (indicator) =>
-        [...indicator.querySelectorAll("img")].some((el) =>
-          TARGET_FERTILIZED.has(el.getAttribute("src"))
-        )
-    );
-    return !alreadyFertilized;
   }
  
   function getContainer() {
@@ -319,16 +299,23 @@
       g.button.style.opacity = locked ? "0.4" : "1";
     });
   }
- 
-  // Game chỉ lắng nghe onClick (đã kiểm tra props React), nên click nhiều lần = N lần click liên tiếp,
-  // không bắn thêm sự kiện dblclick.
-  async function multiClick(el, times) {
+
+  // Mỗi lần emit pointerdown + pointerup trên zone = 1 click, đi qua makeClickable của game
+  // (giữ guard visiting/landscaping). Điều kiện trong core/clickable.ts: cùng downTime, button 0, getDistance() nhỏ, camera không pan.
+  function clickZone(zone) {
+    const pointer = { downTime: performance.now(), button: 0, wasTouch: false, isDown: false, getDistance: () => 0 };
+    zone.emit("pointerdown", pointer);
+    zone.emit("pointerup", pointer);
+  }
+
+  // Click nhiều lần = N lần click liên tiếp cách nhau 10-20ms (game cần vài ms xử lý click trước).
+  async function multiClick(zone, times) {
     for (let i = 0; i < times; i++) {
       if (i > 0) await sleep(randomDelay());
-      el.click();
+      clickZone(zone);
     }
   }
- 
+
   async function runManualClick(group) {
     if (runningGroup) {
       console.log(`${group.key}: đang chạy ${runningGroup.key}, bỏ qua lần bấm này.`);
@@ -337,31 +324,20 @@
     runningGroup = group;
     setButtonState(group.button, true, group.key);
     setOtherButtonsLocked(true);
- 
-    let targets = [...getContainer().querySelectorAll("img")].filter(
-      (el) => group.targetSet.has(el.getAttribute("src"))
-    );
-    const matchedCount = targets.length;
-    if (typeof group.filter === "function") {
-      targets = targets.filter(group.filter);
-    }
-    console.log(`${group.key}: tìm thấy ${matchedCount} ảnh khớp, ${targets.length} ảnh được click (${matchedCount - targets.length} bị loại bởi filter).`);
- 
+
     try {
-      for (const el of targets) {
-        if (!el.isConnected) continue;
+      const scene = await getFarmScene();
+      const targets = group.collect(scene);
+      console.log(`${group.key}: ${targets.length} mục tiêu sẵn sàng.`);
+      for (const target of targets) {
         // Kiểm tra tại thời điểm click vì hạt cạn dần trong lúc chạy.
-        if (group.stopWhen?.(el)) {
+        if (group.stopWhen?.(scene, target)) {
           console.log(`${group.key}: stopWhen thỏa, dừng.`);
           break;
         }
         const times = group.clicks ?? 1;
-        const target = group.targetSelector ? el.closest(group.targetSelector) : el;
-        if (!target) {
-          throw new Error(`${group.key}: không tìm thấy ${group.targetSelector} bao quanh ảnh.`);
-        }
-        await multiClick(target, times);
-        logClick(`Đã click x${times} (${group.key}):`, el);
+        await multiClick(target.zone, times);
+        console.log(`Đã click x${times} (${group.key}):`, target.id);
         await sleep(randomDelay());
       }
     } finally {
@@ -512,21 +488,20 @@
   });
 
   // ===== Auto trồng và thu hoạch =====
-  // Thêm cây mới: thêm 1 object vào AUTO_CROPS (crop = tên thư mục ảnh hạt của cây trong game-assets/crops).
-  // Điều kiện chạy: slot đầu hotbar là seed.png của đúng cây và còn hạt (assertAutoReady, không thỏa thì throw).
-  // Mỗi lượt = 1 lần runManualClick (srcs = SEEDS như nhóm CROPS): thu hoạch MỌI cây đã chín (kể cả cây khác cây đã chọn),
+  // Thêm cây mới: thêm 1 object vào AUTO_CROPS (seed = tên item hạt trong game, đúng như hotbar chọn: bridge.ui.get().selectedItem).
+  // Điều kiện chạy: item đang chọn ở hotbar đúng là hạt của cây và còn hạt trong inventory (assertAutoReady, không thỏa thì throw).
+  // Mỗi lượt = 1 lần runManualClick (collectCrops như nhóm CROPS): thu hoạch MỌI ô đã chín (kể cả cây khác cây đã chọn),
   // trồng lại cây đã chọn ở click 2, và trồng cả ô đất trống. Cây đang mọc không bị đụng tới.
-  // Lượt kế tiếp do polling DOM, không phụ thuộc thời gian chờ của cây.
+  // Lượt kế tiếp do polling trạng thái ô, không phụ thuộc thời gian chờ của cây.
   const AUTO_CROPS = [
-    { key: "SUNFLOWER", color: "#eab308", crop: "sunflower" },
-    { key: "POTATO", color: "#a16207", crop: "potato" },
-    { key: "RHUBARB", color: "#be123c", crop: "rhubarb" },
-    { key: "ZUCCHINI", color: "#15803d", crop: "zucchini" },
-    { key: "PUMPKIN", color: "#c2410c", crop: "pumpkin" },
-    { key: "CARROT", color: "#f97316", crop: "carrot" },
-    { key: "YAM", color: "#7c3aed", crop: "yam" },
+    { key: "SUNFLOWER", color: "#eab308", seed: "Sunflower Seed" },
+    { key: "POTATO", color: "#a16207", seed: "Potato Seed" },
+    { key: "RHUBARB", color: "#be123c", seed: "Rhubarb Seed" },
+    { key: "ZUCCHINI", color: "#15803d", seed: "Zucchini Seed" },
+    { key: "PUMPKIN", color: "#c2410c", seed: "Pumpkin Seed" },
+    { key: "CARROT", color: "#f97316", seed: "Carrot Seed" },
+    { key: "YAM", color: "#7c3aed", seed: "Yam Seed" },
   ];
-  const CROPS_BASE_URL = "https://sunflower-land.com/game-assets/crops";
   const AUTO_POLL_MS = 5000; // chu kỳ quét ô chín / ô trống
   const AUTO_MASTER_COLOR = "#0f766e";
   const AUTO_STOP_COLOR = "#dc2626";
@@ -535,19 +510,14 @@
   let runningAuto = null;
   let autoTimer = null;
 
-  // Throw nếu không đủ điều kiện: đúng trang, slot đầu hotbar là hạt của cây này và còn hạt.
-  function assertAutoReady(auto) {
+  // Throw nếu không đủ điều kiện: đúng trang, item đang chọn là hạt của cây này và còn hạt.
+  function assertAutoReady(auto, scene) {
     if (!isAllowedPage()) throw new Error(`AUTO ${auto.key}: sai trang.`);
-    const seedSlot = findSeedSlot();
-    if (!seedSlot) throw new Error(`AUTO ${auto.key}: slot đầu hotbar không có hạt.`);
-    const isThisSeed = [...seedSlot.querySelectorAll("img")].some((el) => el.getAttribute("src") === auto.seedSrc);
-    if (!isThisSeed) throw new Error(`AUTO ${auto.key}: slot đầu hotbar không phải hạt ${auto.key}.`);
-    if (seedSlot.querySelector(SEED_COUNT_BADGE_SELECTOR) === null) throw new Error(`AUTO ${auto.key}: hết hạt.`);
-  }
-
-  // Còn ô đã chín (cây bất kỳ) hoặc ô đất trống để xử lý không.
-  function hasAutoTargets(auto) {
-    return [...getContainer().querySelectorAll("img")].some((el) => auto.group.targetSet.has(el.getAttribute("src")));
+    const item = selectedItem(scene);
+    if (item !== auto.seed) {
+      throw new Error(`AUTO ${auto.key}: item đang chọn là ${JSON.stringify(item)}, cần ${JSON.stringify(auto.seed)}.`);
+    }
+    if (!hasStock(scene, item)) throw new Error(`AUTO ${auto.key}: hết hạt.`);
   }
 
   function setAutoMasterRunning(running) {
@@ -561,13 +531,15 @@
     setAutoMasterRunning(false);
   }
 
-  // Mỗi tick: kiểm tra điều kiện, chạy 1 lượt nếu có việc, rồi mới hẹn tick kế tiếp
+  // Mỗi tick: kiểm tra điều kiện, chạy 1 lượt nếu có ô chín / đất trống, rồi mới hẹn tick kế tiếp
   // (setTimeout nối tiếp nên các lượt không bao giờ chồng nhau). Lỗi: dừng auto rồi throw tiếp.
   async function autoTick(auto) {
     try {
-      assertAutoReady(auto);
+      const scene = await getFarmScene();
+      if (runningAuto !== auto) return; // người dùng bấm Stop trong lúc chờ game
+      assertAutoReady(auto, scene);
       // Đang chạy nhóm khác (thủ công) thì bỏ qua tick này, tick sau thử lại.
-      if (!runningGroup && hasAutoTargets(auto)) await runManualClick(auto.group);
+      if (!runningGroup && collectCrops(scene).length > 0) await runManualClick(auto.group);
     } catch (error) {
       stopAuto();
       throw error;
@@ -603,16 +575,14 @@
   });
 
   AUTO_CROPS.forEach((auto) => {
-    auto.seedSrc = `${CROPS_BASE_URL}/${auto.crop}/seed.png`;
-    // Nhóm cho runManualClick, cùng đối tượng click với nhóm CROPS (không có button: nút cây do Auto quản lý).
+    // Nhóm cho runManualClick, cùng mục tiêu với nhóm CROPS (không có button: nút cây do Auto quản lý).
     auto.group = {
       key: `AUTO_${auto.key}`,
-      srcs: SEEDS,
-      targetSet: new Set(SEEDS),
       clicks: 2, // click 1 thu hoạch, click 2 trồng lại (giống nhóm CROPS)
-      stopWhen: () => {
+      collect: collectCrops,
+      stopWhen: (scene) => {
         if (runningAuto !== auto) return true; // đã bấm Stop
-        assertAutoReady(auto); // hết hạt / đổi slot / sai trang -> throw
+        assertAutoReady(auto, scene); // hết hạt / đổi item / sai trang -> throw
         return false;
       },
     };
