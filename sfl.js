@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SFL
 // @namespace    http://tampermonkey.net/
-// @version      3.0.0
+// @version      3.0.1
 // @description  SFL auto.
 // @author       You
 // @match        https://sunflower-land.com/play/*
@@ -302,17 +302,19 @@
 
   // Mỗi lần emit pointerdown + pointerup trên zone = 1 click, đi qua makeClickable của game
   // (giữ guard visiting/landscaping). Điều kiện trong core/clickable.ts: cùng downTime, button 0, getDistance() nhỏ, camera không pan.
-  function clickZone(zone) {
+  function clickZone(scene, zone) {
+    // Cảm ứng: sau pinch hoặc chạm dừng đà trượt, isPanning của camera còn true tới lần chạm kế, game sẽ bỏ qua click.
+    scene.farmCamera.resetPress();
     const pointer = { downTime: performance.now(), button: 0, wasTouch: false, isDown: false, getDistance: () => 0 };
     zone.emit("pointerdown", pointer);
     zone.emit("pointerup", pointer);
   }
 
   // Click nhiều lần = N lần click liên tiếp cách nhau 10-20ms (game cần vài ms xử lý click trước).
-  async function multiClick(zone, times) {
+  async function multiClick(scene, zone, times) {
     for (let i = 0; i < times; i++) {
       if (i > 0) await sleep(randomDelay());
-      clickZone(zone);
+      clickZone(scene, zone);
     }
   }
 
@@ -336,7 +338,7 @@
           break;
         }
         const times = group.clicks ?? 1;
-        await multiClick(target.zone, times);
+        await multiClick(scene, target.zone, times);
         console.log(`Đã click x${times} (${group.key}):`, target.id);
         await sleep(randomDelay());
       }
