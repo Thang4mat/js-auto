@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SFL
 // @namespace    http://tampermonkey.net/
-// @version      3.0.1
+// @version      3.1.0
 // @description  SFL auto.
 // @author       You
 // @match        https://sunflower-land.com/play/*
@@ -160,8 +160,12 @@
   }
 
   // Đất trống hoặc cây đã chín (không gồm cây đang mọc, kể cả khi đang chọn compost).
+  // Ô chín cần 2 click (1 thu hoạch, 2 trồng lại); đất trống chỉ cần 1 (click thứ 2 không còn việc gì để làm).
   function collectCrops(scene) {
-    return collectPlots(scene, (plot) => !plot.growing || RIPE_TEXTURES.has(plotTexture(plot)));
+    return collectPlots(scene, (plot) => !plot.growing || RIPE_TEXTURES.has(plotTexture(plot))).map((target) => ({
+      ...target,
+      clicks: target.empty ? 1 : 2,
+    }));
   }
 
   // Item đang chọn ở hotbar (tên item, vd "Pickaxe") và còn trong inventory không.
@@ -175,8 +179,8 @@
 
   // ===== Danh sách chỉ click khi bấm nút thủ công =====
   // Thêm nhóm mới: thêm 1 object vào mảng này, mọi logic/nút bên dưới tự chạy theo.
-  // { key, color, collect(scene) -> [{ id, zone, empty? }], clicks?, stopWhen?(scene, target) }
-  // clicks = số lần click liên tiếp trên mỗi mục tiêu (mặc định 1, cách nhau 10-20ms).
+  // { key, color, collect(scene) -> [{ id, zone, empty?, clicks? }], clicks?, stopWhen?(scene, target) }
+  // clicks = số lần click liên tiếp trên mỗi mục tiêu (mặc định 1, cách nhau 10-20ms); target.clicks (nếu có) ưu tiên hơn group.clicks.
   // stopWhen đúng -> break cả nhóm, kiểm tra ngay trước mỗi mục tiêu.
   const MANUAL_GROUPS = [
     { key: "ROCK", color: "#313131", collect: (scene) => collectNodes(scene, "stone") },
@@ -193,8 +197,7 @@
     {
       key: "CROPS",
       color: "#16a34a",
-      clicks: 2, // click 1 thu hoạch, click 2 trồng lại
-      collect: collectCrops,
+      collect: collectCrops, // số click theo từng ô (ô chín 2, đất trống 1)
       // Dừng cả nhóm khi gặp ô đất trống mà item đang chọn đã hết trong inventory.
       stopWhen: (scene, target) => target.empty && !hasStock(scene, selectedItem(scene)),
     },
@@ -337,7 +340,7 @@
           console.log(`${group.key}: stopWhen thỏa, dừng.`);
           break;
         }
-        const times = group.clicks ?? 1;
+        const times = target.clicks ?? group.clicks ?? 1;
         await multiClick(scene, target.zone, times);
         console.log(`Đã click x${times} (${group.key}):`, target.id);
         await sleep(randomDelay());
@@ -493,8 +496,11 @@
   // Thêm cây mới: thêm 1 object vào AUTO_CROPS (seed = tên item hạt trong game, đúng như hotbar chọn: bridge.ui.get().selectedItem).
   // Điều kiện chạy: item đang chọn ở hotbar đúng là hạt của cây và còn hạt trong inventory (assertAutoReady, không thỏa thì throw).
   // Mỗi lượt = 1 lần runManualClick (collectCrops như nhóm CROPS): thu hoạch MỌI ô đã chín (kể cả cây khác cây đã chọn),
-  // trồng lại cây đã chọn ở click 2, và trồng cả ô đất trống. Cây đang mọc không bị đụng tới.
+  // trồng lại cây đã chọn ở click 2, và trồng cả ô đất trống (1 click). Cây đang mọc không bị đụng tới.
   // Lượt kế tiếp do polling trạng thái ô, không phụ thuộc thời gian chờ của cây.
+  // Auto tự dừng (nút về Auto, lý do ở console) khi game mở modal hoặc prompt chest reward ngay trong lúc click
+  // (hạt trái mùa -> seasonalSeed, ô dính weather -> weatherPlot, chest), hoặc khi game đang tắt input (modal / route đang mở):
+  // emit vào zone bỏ qua cờ input của game nên script phải tự tôn trọng.
   const AUTO_CROPS = [
     { key: "SUNFLOWER", color: "#eab308", seed: "Sunflower Seed" },
     { key: "POTATO", color: "#a16207", seed: "Potato Seed" },
@@ -504,7 +510,7 @@
     { key: "CARROT", color: "#f97316", seed: "Carrot Seed" },
     { key: "YAM", color: "#7c3aed", seed: "Yam Seed" },
   ];
-  const AUTO_POLL_MS = 5000; // chu kỳ quét ô chín / ô trống
+  const AUTO_POLL_MS = 1000; // chu kỳ quét ô chín / ô trống (đồng hồ game cũng chạy 1 lần/giây)
   const AUTO_MASTER_COLOR = "#0f766e";
   const AUTO_STOP_COLOR = "#dc2626";
 
@@ -512,9 +518,10 @@
   let runningAuto = null;
   let autoTimer = null;
 
-  // Throw nếu không đủ điều kiện: đúng trang, item đang chọn là hạt của cây này và còn hạt.
+  // Throw nếu không đủ điều kiện: đúng trang, game đang nhận input, item đang chọn là hạt của cây này và còn hạt.
   function assertAutoReady(auto, scene) {
     if (!isAllowedPage()) throw new Error(`AUTO ${auto.key}: sai trang.`);
+    if (!scene.game.input.enabled) throw new Error(`AUTO ${auto.key}: game đang tắt input (modal hoặc route đang mở).`);
     const item = selectedItem(scene);
     if (item !== auto.seed) {
       throw new Error(`AUTO ${auto.key}: item đang chọn là ${JSON.stringify(item)}, cần ${JSON.stringify(auto.seed)}.`);
@@ -533,6 +540,27 @@
     setAutoMasterRunning(false);
   }
 
+  // Gọi từ listener của game (đồng bộ, ngay trong zone.emit): không được throw vì sẽ làm hỏng vòng gọi listener của game,
+  // nên chỉ log lý do rồi dừng. stopAuto đặt runningAuto = null, stopWhen của nhóm break ở mục tiêu kế tiếp.
+  function blockAuto(auto, reason) {
+    if (runningAuto !== auto) return;
+    console.error(`AUTO ${auto.key}: dừng, ${reason}.`);
+    stopAuto();
+  }
+
+  // Chỉ lắng nghe trong lúc chạy 1 lượt click: modal / prompt chest do chính click của Auto mở ra thì đến đồng bộ,
+  // còn modal mở giữa 2 lượt sẽ bị assertAutoReady bắt ở tick kế tiếp (cờ input của game). Trả về hàm hủy đăng ký.
+  function watchBlockers(auto, scene) {
+    const { bridge } = findCropRenderer(scene);
+    const unsubscribes = [
+      bridge.farmModal.subscribe((request) => blockAuto(auto, `game mở modal ${JSON.stringify(request.name)}`)),
+      bridge.chestReward.subscribe((reward) => {
+        if (reward) blockAuto(auto, "game mở prompt chest reward");
+      }),
+    ];
+    return () => unsubscribes.forEach((unsubscribe) => unsubscribe());
+  }
+
   // Mỗi tick: kiểm tra điều kiện, chạy 1 lượt nếu có ô chín / đất trống, rồi mới hẹn tick kế tiếp
   // (setTimeout nối tiếp nên các lượt không bao giờ chồng nhau). Lỗi: dừng auto rồi throw tiếp.
   async function autoTick(auto) {
@@ -541,7 +569,14 @@
       if (runningAuto !== auto) return; // người dùng bấm Stop trong lúc chờ game
       assertAutoReady(auto, scene);
       // Đang chạy nhóm khác (thủ công) thì bỏ qua tick này, tick sau thử lại.
-      if (!runningGroup && collectCrops(scene).length > 0) await runManualClick(auto.group);
+      if (!runningGroup && collectCrops(scene).length > 0) {
+        const unwatch = watchBlockers(auto, scene);
+        try {
+          await runManualClick(auto.group);
+        } finally {
+          unwatch();
+        }
+      }
     } catch (error) {
       stopAuto();
       throw error;
@@ -580,8 +615,7 @@
     // Nhóm cho runManualClick, cùng mục tiêu với nhóm CROPS (không có button: nút cây do Auto quản lý).
     auto.group = {
       key: `AUTO_${auto.key}`,
-      clicks: 2, // click 1 thu hoạch, click 2 trồng lại (giống nhóm CROPS)
-      collect: collectCrops,
+      collect: collectCrops, // số click theo từng ô (ô chín 2, đất trống 1), giống nhóm CROPS
       stopWhen: (scene) => {
         if (runningAuto !== auto) return true; // đã bấm Stop
         assertAutoReady(auto, scene); // hết hạt / đổi item / sai trang -> throw
